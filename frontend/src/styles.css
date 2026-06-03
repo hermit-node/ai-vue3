@@ -1,0 +1,64 @@
+html {
+  overflow-y: auto;
+}
+
+body {
+  margin: 0;
+  background: #0b1020;
+}
+
+.page-shell {
+  max-width: 1280px;
+  margin: 0 auto;
+}
+
+.soft-card {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(8px);
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+}
+
+.drop-zone {
+  border: 2px dashed rgba(255, 255, 255, 0.25);
+  border-radius: 18px;
+  transition: transform 160ms ease, border-color 160ms ease, background 160ms ease;
+}
+
+.drop-zone.is-over {
+  transform: scale(1.01);
+  border-color: rgba(124, 77, 255, 0.95);
+  background: rgba(124, 77, 255, 0.10);
+}
+
+.drag-card {
+  cursor: grab;
+  transition: transform 160ms ease, opacity 160ms ease, border-color 160ms ease;
+}
+
+.drag-card:active {
+  cursor: grabbing;
+}
+
+.drag-card.is-dragging {
+  opacity: 0.5;
+  transform: scale(0.98);
+}
+
+.organizer-move,
+.organizer-enter-active,
+.organizer-leave-active {
+  transition: all 180ms ease;
+}
+
+.organizer-enter-from,
+.organizer-leave-to {
+  opacity: 0;
+  transform: translateY(8px);
+}
+
+.organizer-leave-active {
+  position: absolute;
+}

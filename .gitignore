@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+backend/.venv/
+.venv/
+venv/
+
+# Secrets
+.env
+backend/.env
+frontend/.env
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+node_modules/
+dist/
+
+# Runtime uploads
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/uploads/.upload_index.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Logs
+*.log

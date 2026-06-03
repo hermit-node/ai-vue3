@@ -1,0 +1,6 @@
+Flask>=3,<4
+python-dotenv>=1,<2
+Werkzeug>=3,<4
+
+psycopg[binary]>=3,<4
+psycopg-pool>=3,<4
