@@ -16,6 +16,8 @@ from flask import Flask, abort, jsonify, make_response, request, send_file, send
 from werkzeug.utils import secure_filename
 
 from db import check_db, db_config, latest_ohlc_rows, list_tables, stock_screener_rows
+from ohlc import interval_ohlc_rows, list_ohlc_table_groups
+from watchlist import add_watchlist_symbol, get_watchlist_symbols, remove_watchlist_symbol, yfinance_watchlist_quotes
 
 load_dotenv()
 
@@ -25,14 +27,7 @@ UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", Path(__file__).resolve().parent / "upl
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_INDEX = UPLOAD_DIR / ".upload_index.json"
 
-DEFAULT_ALLOWED_EXTENSIONS = {
-    ".json",
-    ".txt",
-    ".csv",
-    ".md",
-    ".log",
-}
-
+DEFAULT_ALLOWED_EXTENSIONS = {".json", ".txt", ".csv", ".md", ".log"}
 ALLOWED_EXTENSIONS = {
     ext.strip().lower()
     for ext in os.getenv("ALLOWED_UPLOAD_EXTENSIONS", ",".join(sorted(DEFAULT_ALLOWED_EXTENSIONS))).split(",")
@@ -41,23 +36,12 @@ ALLOWED_EXTENSIONS = {
 
 APP_ACCESS_MODE = os.getenv("APP_ACCESS_MODE", "tailscale").strip().lower()
 APP_API_TOKEN = os.getenv("APP_API_TOKEN", "").strip()
-APP_ALLOWED_HOSTS = {
-    value.strip().lower()
-    for value in os.getenv("APP_ALLOWED_HOSTS", "").split(",")
-    if value.strip()
-}
-APP_ALLOWED_ORIGINS = {
-    value.strip().rstrip("/").lower()
-    for value in os.getenv("APP_ALLOWED_ORIGINS", "").split(",")
-    if value.strip()
-}
+APP_ALLOWED_HOSTS = {value.strip().lower() for value in os.getenv("APP_ALLOWED_HOSTS", "").split(",") if value.strip()}
+APP_ALLOWED_ORIGINS = {value.strip().rstrip("/").lower() for value in os.getenv("APP_ALLOWED_ORIGINS", "").split(",") if value.strip()}
 MAX_MB = int(os.getenv("MAX_CONTENT_LENGTH_MB", "50"))
 
 TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
-LOCAL_NETS = [
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("::1/128"),
-]
+LOCAL_NETS = [ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128")]
 PRIVATE_NETS = [
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -83,6 +67,15 @@ def split_host(value: str | None) -> str:
     return host.split(":", 1)[0]
 
 
+def host_matches(host: str, allowed: str) -> bool:
+    allowed = split_host(allowed)
+    if not allowed:
+        return False
+    if allowed.startswith("*."):
+        return host.endswith(allowed[1:])
+    return host == allowed
+
+
 def as_ip(value: str | None) -> ipaddress._BaseAddress | None:
     try:
         return ipaddress.ip_address(value or "")
@@ -95,8 +88,6 @@ def ip_in_networks(ip: ipaddress._BaseAddress | None, networks: list[ipaddress._
 
 
 def client_ip() -> ipaddress._BaseAddress | None:
-    # Use remote_addr by default. Only trust X-Forwarded-For if you knowingly put this
-    # behind a trusted reverse proxy and set TRUST_PROXY_HEADERS=1.
     if os.getenv("TRUST_PROXY_HEADERS", "0") == "1":
         forwarded = request.headers.get("X-Forwarded-For", "").split(",", 1)[0].strip()
         if forwarded:
@@ -111,7 +102,6 @@ def network_allowed(ip: ipaddress._BaseAddress | None) -> bool:
         return True
     if APP_ACCESS_MODE == "lan":
         return ip_in_networks(ip, PRIVATE_NETS) or bool(ip and ip in TAILSCALE_NET)
-    # safest default: localhost + Tailscale only
     return bool(ip and ip in TAILSCALE_NET)
 
 
@@ -121,7 +111,9 @@ def host_allowed(host: str | None) -> bool:
         return True
     if host in {"localhost", "127.0.0.1", "::1"}:
         return True
-    if host in APP_ALLOWED_HOSTS:
+    if any(host_matches(host, allowed) for allowed in APP_ALLOWED_HOSTS):
+        return True
+    if APP_ACCESS_MODE in {"tailscale", "lan"} and host.endswith(".ts.net"):
         return True
     ip = as_ip(host)
     if APP_ACCESS_MODE == "open":
@@ -157,22 +149,16 @@ def token_allowed() -> bool:
 def protect_api():
     if not request.path.startswith("/api/"):
         return None
-
     if not network_allowed(client_ip()):
         return jsonify({"ok": False, "error": "This API is limited to localhost/Tailscale by default."}), 403
-
     if not host_allowed(request.host):
         return jsonify({"ok": False, "error": "Host header is not allowed."}), 403
-
     if not origin_allowed(request.headers.get("Origin")):
         return jsonify({"ok": False, "error": "CORS origin is not allowed."}), 403
-
     if request.method == "OPTIONS":
         return make_response("", 204)
-
     if not token_allowed():
         return jsonify({"ok": False, "error": "Missing or invalid API token."}), 401
-
     return None
 
 
@@ -222,7 +208,6 @@ def safe_preview(path: Path, limit: int = 20_000) -> str:
 
 
 def normalize_json_payload(payload: Any) -> dict[str, Any]:
-    """Return list-like data in a stable shape for the UI."""
     if isinstance(payload, list):
         items = payload
     elif isinstance(payload, dict):
@@ -242,7 +227,6 @@ def normalize_json_payload(payload: Any) -> dict[str, Any]:
         else:
             row = {"id": index, "label": str(item), "value": item}
         normalized.append(row)
-
     return {"count": len(normalized), "items": normalized}
 
 
@@ -269,17 +253,15 @@ def upload_summary(row: dict[str, Any], include_preview: bool = False) -> dict[s
 
 @app.get("/api/health")
 def health():
-    return jsonify(
-        {
-            "ok": True,
-            "service": "flask-vue-vuetify-tailscale-starter",
-            "time_utc": utc_now(),
-            "frontend_dist_exists": FRONTEND_DIST.exists(),
-            "access_mode": APP_ACCESS_MODE,
-            "api_token_enabled": bool(APP_API_TOKEN),
-            "client_ip": str(client_ip()) if client_ip() else None,
-        }
-    )
+    return jsonify({
+        "ok": True,
+        "service": "flask-vue-vuetify-tailscale-starter",
+        "time_utc": utc_now(),
+        "frontend_dist_exists": FRONTEND_DIST.exists(),
+        "access_mode": APP_ACCESS_MODE,
+        "api_token_enabled": bool(APP_API_TOKEN),
+        "client_ip": str(client_ip()) if client_ip() else None,
+    })
 
 
 @app.get("/api/stocks/sample")
@@ -311,6 +293,85 @@ def db_tables():
         return jsonify({"ok": True, "schema": db_config()["schema"], "tables": tables, "count": len(tables)})
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc), "schema": db_config()["schema"]}), 500
+
+
+@app.get("/api/ohlc/table-groups")
+def ohlc_table_groups():
+    status = check_db()
+    if not status.get("ok"):
+        return jsonify(status | {"tables": [], "timeframes": []}), 503
+    try:
+        return jsonify({"ok": True, **list_ohlc_table_groups(), "time_utc": utc_now()})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc), "tables": [], "timeframes": [], "schema": db_config()["schema"]}), 500
+
+
+@app.get("/api/ohlc/intervals")
+def ohlc_intervals():
+    table = request.args.get("table", "").strip()
+    if not table:
+        return jsonify({"ok": False, "error": "Missing table parameter.", "rows": []}), 400
+    try:
+        interval_minutes = int(request.args.get("interval_minutes", "30"))
+    except ValueError:
+        interval_minutes = 30
+    try:
+        limit = int(request.args.get("limit", "500"))
+    except ValueError:
+        limit = 500
+    try:
+        return jsonify({
+            "ok": True,
+            **interval_ohlc_rows(
+                table_name=table,
+                interval_minutes=interval_minutes,
+                start_date=request.args.get("start_date") or None,
+                end_date=request.args.get("end_date") or None,
+                limit=limit,
+            ),
+            "time_utc": utc_now(),
+        })
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc), "table": table, "schema": db_config()["schema"], "rows": []}), 500
+
+
+@app.get("/api/watchlist")
+def watchlist_get():
+    return jsonify({"ok": True, "symbols": get_watchlist_symbols(), "time_utc": utc_now()})
+
+
+@app.post("/api/watchlist")
+def watchlist_add():
+    data = request.get_json(silent=True) or {}
+    symbol = str(data.get("symbol", "")).strip()
+    if not symbol:
+        return jsonify({"ok": False, "error": "Missing symbol."}), 400
+    try:
+        symbols = add_watchlist_symbol(symbol)
+        return jsonify({"ok": True, "symbols": symbols, "time_utc": utc_now()})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+
+@app.delete("/api/watchlist/<symbol>")
+def watchlist_delete(symbol: str):
+    try:
+        symbols = remove_watchlist_symbol(symbol)
+        return jsonify({"ok": True, "symbols": symbols, "time_utc": utc_now()})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+
+@app.get("/api/watchlist/quotes")
+def watchlist_quotes():
+    requested = request.args.get("symbols", "").strip()
+    symbols = [item.strip() for item in requested.split(",") if item.strip()] if requested else None
+    try:
+        return jsonify({"ok": True, **yfinance_watchlist_quotes(symbols)})
+    except ModuleNotFoundError:
+        return jsonify({"ok": False, "error": "yfinance is not installed. Run: pip install -r backend/requirements.txt", "rows": []}), 500
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc), "rows": []}), 500
 
 
 @app.get("/api/stocks/db/screener")
@@ -392,10 +453,8 @@ def delete_upload(upload_id: str):
             deleted = row
         else:
             kept.append(row)
-
     if not deleted:
         return jsonify({"ok": False, "error": "Upload not found."}), 404
-
     path = UPLOAD_DIR / str(deleted.get("stored_name", ""))
     if path.exists() and path.is_file():
         path.unlink()
@@ -407,22 +466,18 @@ def delete_upload(upload_id: str):
 def upload_file():
     if "file" not in request.files:
         return jsonify({"ok": False, "error": "No file field was provided."}), 400
-
     file = request.files["file"]
     if not file.filename:
         return jsonify({"ok": False, "error": "File had no filename."}), 400
-
     original_name = secure_filename(file.filename)
     suffix = Path(original_name).suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
         return jsonify({"ok": False, "error": f"Unsupported file type '{suffix}'. Allowed: {sorted(ALLOWED_EXTENSIONS)}"}), 400
-
     upload_id = uuid.uuid4().hex
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     stored_name = f"{timestamp}_{upload_id[:8]}_{original_name}"
     target = UPLOAD_DIR / stored_name
     file.save(target)
-
     mime_type = mimetypes.guess_type(original_name)[0] or file.mimetype or "application/octet-stream"
     row = {
         "id": upload_id,
@@ -436,7 +491,6 @@ def upload_file():
     rows = load_upload_index()
     rows.append(row)
     save_upload_index(rows)
-
     return jsonify({"ok": True, "upload": upload_summary(row, include_preview=True)})
 
 
@@ -445,19 +499,15 @@ def upload_file():
 def serve_vue(path: str):
     if path.startswith("api/"):
         abort(404)
-
     if FRONTEND_DIST.exists():
         requested = FRONTEND_DIST / path
         if path and requested.exists() and requested.is_file():
             return send_from_directory(FRONTEND_DIST, path)
         return send_from_directory(FRONTEND_DIST, "index.html")
-
-    return jsonify(
-        {
-            "message": "Flask API is running. Start Vite dev server on port 5173, or run pnpm build in frontend.",
-            "api_health": "/api/health",
-        }
-    )
+    return jsonify({
+        "message": "Flask API is running. Start Vite dev server on port 5173, or run pnpm build in frontend.",
+        "api_health": "/api/health",
+    })
 
 
 if __name__ == "__main__":
